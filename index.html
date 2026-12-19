@@ -581,7 +581,21 @@
           <label class="flex items-center justify-between py-2 border-b border-line/60 cursor-pointer">
             <span>Auto-Mikrofon bei Rückfrage</span>
             <input id="drawer-automic-toggle" type="checkbox" class="w-5 h-5 accent-sage" />
-          </label>
+          </label><div class="pt-2 space-y-2.5 border-t border-line/60">
+            <label class="flex items-center justify-between py-1 cursor-pointer">
+              <span>KI-Stimme (ElevenLabs)</span>
+              <input id="drawer-eleven-toggle" type="checkbox" class="w-5 h-5 accent-sage" />
+            </label>
+            <input id="drawer-eleven-key" type="password" autocomplete="off" placeholder="ElevenLabs API-Key (sk_...)"
+              class="w-full bg-bg border border-line rounded-xl px-3 py-2 text-xs text-ink outline-none focus:border-sage" />
+            <input id="drawer-eleven-voice" type="text" autocomplete="off" placeholder="Voice ID (aus My Voices)"
+              class="w-full bg-bg border border-line rounded-xl px-3 py-2 text-xs text-ink outline-none focus:border-sage" />
+            <div class="grid grid-cols-2 gap-2">
+              <button id="btn-eleven-test" type="button" class="btn-calm py-2 px-3 rounded-xl bg-bg border border-line text-xs text-ink">Stimme testen</button>
+              <button id="btn-eleven-clear-cache" type="button" class="btn-calm py-2 px-3 rounded-xl bg-bg border border-line text-xs text-muted">Cache leeren</button>
+            </div>
+            <div id="drawer-eleven-status" class="text-[11px] text-muted">Fallback: iPhone-Stimme</div>
+          </div>
         </div>
 
         <div class="space-y-2">
@@ -665,7 +679,10 @@
       autoMicEnabled: true,
       confidenceThreshold: 0.72,
       // Robusterer Standardwert (30 statt 24) speziell für iPhone ohne Zusatzbeleuchtung
-      diffSensitivity: 30
+      diffSensitivity: 30,
+      elevenEnabled: false,
+      elevenApiKey: '',
+      elevenVoiceId: '',
     };
 
     let settings = loadSettings();
@@ -805,6 +822,12 @@
       drawerVoice: document.getElementById('drawer-voice-toggle'),
       drawerSound: document.getElementById('drawer-sound-toggle'),
       drawerAutoMic: document.getElementById('drawer-automic-toggle'),
+      drawerElevenToggle: document.getElementById('drawer-eleven-toggle'),
+      drawerElevenKey: document.getElementById('drawer-eleven-key'),
+      drawerElevenVoice: document.getElementById('drawer-eleven-voice'),
+      btnElevenTest: document.getElementById('btn-eleven-test'),
+      btnElevenClearCache: document.getElementById('btn-eleven-clear-cache'),
+      drawerElevenStatus: document.getElementById('drawer-eleven-status'),
       iconSoundOn: document.getElementById('icon-sound-on'),
       iconSoundOff: document.getElementById('icon-sound-off'),
       wakelockStatus: document.getElementById('wakelock-status')
@@ -1123,10 +1146,108 @@
         this.isListening = false;
         this.updateMicUI();
       },
+      elevenCache: new Map(),
+      currentAudio: null,
 
-      speak(text, { listenAfter = false, force = false, fast = false } = {}) {
+      clearElevenCache() {
+        this.elevenCache.forEach((url) => {
+          try { URL.revokeObjectURL(url); } catch (_) {}
+        });
+        this.elevenCache.clear();
+        if (el.drawerElevenStatus) {
+          el.drawerElevenStatus.textContent = 'Cache geleert · Fallback: iPhone-Stimme';
+        }
+      },
+
+      async speakWithElevenLabs(text, onDone) {
+        const apiKey = (settings.elevenApiKey || '').trim();
+        const voiceId = (settings.elevenVoiceId || '').trim();
+        if (!settings.elevenEnabled || !apiKey || !voiceId) return false;
+
+        const cacheKey = `${voiceId}::${text}`;
+        let audioUrl = this.elevenCache.get(cacheKey);
+
+        try {
+          if (!audioUrl) {
+            const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
+              method: 'POST',
+              headers: {
+                'xi-api-key': apiKey,
+                'Content-Type': 'application/json',
+                'Accept': 'audio/mpeg'
+              },
+              body: JSON.stringify({
+                text,
+                model_id: 'eleven_flash_v2_5'
+              })
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const blob = await res.blob();
+            audioUrl = URL.createObjectURL(blob);
+            this.elevenCache.set(cacheKey, audioUrl);
+          }
+
+          if (this.currentAudio) {
+            try { this.currentAudio.pause(); } catch (_) {}
+          }
+          const audio = new Audio(audioUrl);
+          this.currentAudio = audio;
+          audio.onended = () => {
+            this.currentAudio = null;
+            onDone();
+          };
+          audio.onerror = () => {
+            this.currentAudio = null;
+            onDone();
+          };
+          await audio.play();
+          if (el.drawerElevenStatus) {
+            el.drawerElevenStatus.textContent = 'Aktiv: ElevenLabs (gecached)';
+          }
+          return true;
+        } catch (err) {
+          if (el.drawerElevenStatus) {
+            el.drawerElevenStatus.textContent = `Fallback aktiv (${err.message || 'Fehler'})`;
+          }
+          return false;
+        }
+      },
+
+     async speak(text, { listenAfter = false, force = false, fast = false } = {}) {
         const shouldResume = (listenAfter && settings.autoMicEnabled && game.active) || (this.handsFree && game.active);
         this.stopListening();
+        const shouldUseEleven = Boolean(
+          text &&
+          (settings.voiceEnabled || force) &&
+          settings.elevenEnabled &&
+          (settings.elevenApiKey || '').trim() &&
+          (settings.elevenVoiceId || '').trim()
+        );
+
+        if (shouldUseEleven) {
+          this.lastSpokenText = String(text).toLowerCase();
+          this.isSpeaking = true;
+          this.updateMicUI();
+
+          const finishEleven = () => {
+            setTimeout(() => {
+              this.isSpeaking = false;
+              this.lastSpokenEndedAt = performance.now();
+              this.updateMicUI();
+              if (this.handsFree && game.active) {
+                this.scheduleRestart(220);
+              } else if (shouldResume && game.active) {
+                this.startListening();
+              }
+            }, fast ? 650 : 850);
+          };
+
+          const played = await this.speakWithElevenLabs(text, finishEleven);
+          if (played) return;
+
+          this.isSpeaking = false;
+          this.updateMicUI();
+        }
 
         if (!text || (!settings.voiceEnabled && !force) || !('speechSynthesis' in window)) {
           if (shouldResume) {
@@ -3872,6 +3993,9 @@
       el.drawerVoice.checked = settings.voiceEnabled;
       el.drawerSound.checked = settings.soundEnabled;
       el.drawerAutoMic.checked = settings.autoMicEnabled;
+      if (el.drawerElevenToggle) el.drawerElevenToggle.checked = Boolean(settings.elevenEnabled);
+      if (el.drawerElevenKey) el.drawerElevenKey.value = settings.elevenApiKey || '';
+      if (el.drawerElevenVoice) el.drawerElevenVoice.value = settings.elevenVoiceId || '';
       el.sliderConf.value = String(Math.round(settings.confidenceThreshold * 100));
       el.sliderConfLabel.textContent = `${Math.round(settings.confidenceThreshold * 100)} %`;
       el.sliderSens.value = String(settings.diffSensitivity);
@@ -3919,6 +4043,37 @@
       el.drawerSound.addEventListener('change', (e) => syncSound(e.target.checked));
       el.setupAutoMic.addEventListener('change', (e) => syncAutoMic(e.target.checked));
       el.drawerAutoMic.addEventListener('change', (e) => syncAutoMic(e.target.checked));
+      if (el.drawerElevenToggle) {
+        el.drawerElevenToggle.addEventListener('change', (e) => {
+          settings.elevenEnabled = e.target.checked;
+          saveSettings();
+        });
+      }
+      if (el.drawerElevenKey) {
+        el.drawerElevenKey.addEventListener('input', (e) => {
+          settings.elevenApiKey = e.target.value.trim();
+          saveSettings();
+        });
+      }
+      if (el.drawerElevenVoice) {
+        el.drawerElevenVoice.addEventListener('input', (e) => {
+          settings.elevenVoiceId = e.target.value.trim();
+          voiceEngine.clearElevenCache();
+          saveSettings();
+        });
+      }
+      if (el.btnElevenTest) {
+        el.btnElevenTest.addEventListener('click', () => {
+          soundEngine.unlock();
+          voiceEngine.speak('Triple zwanzig, Doppel sechzehn.', { force: true });
+        });
+      }
+      if (el.btnElevenClearCache) {
+        el.btnElevenClearCache.addEventListener('click', () => {
+          voiceEngine.clearElevenCache();
+          showToast('Audio-Cache geleert.', 'neutral', 1600);
+        });
+      }
 
       document.getElementById('btn-start-camera').addEventListener('click', async () => {
         soundEngine.unlock();
